@@ -1,7 +1,7 @@
 
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import {
   Zap,
@@ -10,9 +10,10 @@ import {
   DollarSign,
 } from "lucide-react";
 
-import rawData from "@/data/service-usage.json";
-
-import { ServiceRecord } from "@/types/dashboard";
+import type {
+  ServiceRecord,
+  ServiceStats,
+} from "@/types/dashboard";
 
 import DashboardHeader from "@/components/DashboardHeader";
 import DashboardFilters from "@/components/DashboardFilters";
@@ -23,11 +24,15 @@ import CostByServiceChart from "@/components/CostByServiceChart";
 import ServicePerformanceTable from "@/components/ServicePerformanceTable";
 import DataQualityPanel from "@/components/DataQualityPanel";
 
-const data = rawData as ServiceRecord[];
+// API response type
+interface UsageApiResponse {
+  success: boolean;
+  count: number;
+  data: ServiceRecord[];
+  message?: string;
+}
 
-const MIN_DATE = "2026-10-01";
-const MAX_DATE = "2026-10-30";
-
+// Formatting helpers
 const formatNumber = (value: number) =>
   new Intl.NumberFormat("en-US").format(Math.round(value));
 
@@ -44,32 +49,112 @@ const average = (values: number[]) =>
     : 0;
 
 export default function DashboardPage() {
-  // Filter states
-  const [startDate, setStartDate] = useState(MIN_DATE);
-  const [endDate, setEndDate] = useState(MAX_DATE);
+
+
+  const [data, setData] = useState<ServiceRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
+
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
 
   const [service, setService] = useState("all");
   const [search, setSearch] = useState("");
 
-  // Unique service names
-  const services = useMemo(
-    () =>
-      [...new Set(data.map((item) => item.service))].sort(),
-    []
-  );
 
-  // Filter data
+  useEffect(() => {
+    const controller = new AbortController();
+
+    async function fetchUsageData() {
+      try {
+        setLoading(true);
+        setError(null);
+
+        const response = await fetch("/api", {
+          method: "GET",
+          signal: controller.signal,
+          cache: "no-store",
+        });
+
+        if (!response.ok) {
+          throw new Error(
+            `API request failed with status ${response.status}`
+          );
+        }
+
+        const result: UsageApiResponse = await response.json();
+
+        if (
+          !result.success ||
+          !Array.isArray(result.data)
+        ) {
+          throw new Error(
+            result.message || "Invalid API response"
+          );
+        }
+
+        setData(result.data);
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          err.name !== "AbortError"
+        ) {
+          setError(err.message);
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
+      }
+    }
+
+    fetchUsageData();
+
+    return () => controller.abort();
+  }, [retryCount]);
+
+
+  const minDate = useMemo(() => {
+    if (!data.length) return "";
+
+    return data.reduce(
+      (min, item) =>
+        item.date < min ? item.date : min,
+      data[0].date
+    );
+  }, [data]);
+
+  const maxDate = useMemo(() => {
+    if (!data.length) return "";
+
+    return data.reduce(
+      (max, item) =>
+        item.date > max ? item.date : max,
+      data[0].date
+    );
+  }, [data]);
+
+  const effectiveStartDate = startDate || minDate;
+  const effectiveEndDate = endDate || maxDate;
+
+  const services = useMemo(() => {
+    return [
+      ...new Set(data.map((item) => item.service)),
+    ].sort();
+  }, [data]);
+
   const filteredData = useMemo(() => {
+    const query = search.toLowerCase().trim();
+
     return data.filter((item) => {
       const matchesDate =
-        item.date >= startDate &&
-        item.date <= endDate;
+        item.date >= effectiveStartDate &&
+        item.date <= effectiveEndDate;
 
       const matchesService =
         service === "all" ||
         item.service === service;
-
-      const query = search.toLowerCase().trim();
 
       const matchesSearch =
         !query ||
@@ -82,9 +167,14 @@ export default function DashboardPage() {
         matchesSearch
       );
     });
-  }, [startDate, endDate, service, search]);
+  }, [
+    data,
+    effectiveStartDate,
+    effectiveEndDate,
+    service,
+    search,
+  ]);
 
-  // Calculate dashboard KPIs
   const metrics = useMemo(() => {
     const requests = filteredData.reduce(
       (sum, item) => sum + item.requests,
@@ -104,22 +194,25 @@ export default function DashboardPage() {
     const latencies = filteredData
       .map((item) => item.p95_ms)
       .filter(
-        (value): value is number => value !== null
+        (value): value is number =>
+          value !== null && value !== undefined
       );
 
     return {
       requests,
       errors,
       cost,
+
       errorRate: requests
         ? (errors / requests) * 100
         : 0,
+
       avgLatency: average(latencies),
+
       records: filteredData.length,
     };
   }, [filteredData]);
 
-  // Daily request trend
   const dailyTrend = useMemo(() => {
     const grouped: Record<
       string,
@@ -148,8 +241,7 @@ export default function DashboardPage() {
     );
   }, [filteredData]);
 
-  // Service-wise aggregation
-  const serviceStats = useMemo(() => {
+  const serviceStats = useMemo<ServiceStats[]>(() => {
     const grouped: Record<
       string,
       {
@@ -164,8 +256,10 @@ export default function DashboardPage() {
     > = {};
 
     filteredData.forEach((item) => {
-      if (!grouped[item.service]) {
-        grouped[item.service] = {
+      const key = `${item.service}||${item.region}`;
+
+      if (!grouped[key]) {
+        grouped[key] = {
           service: item.service,
           region: item.region,
           requests: 0,
@@ -176,14 +270,17 @@ export default function DashboardPage() {
         };
       }
 
-      const current = grouped[item.service];
+      const current = grouped[key];
 
       current.requests += item.requests;
       current.errors += item.errors;
       current.cost += item.cost_usd;
       current.records += 1;
 
-      if (item.p95_ms !== null) {
+      if (
+        item.p95_ms !== null &&
+        item.p95_ms !== undefined
+      ) {
         current.latencies.push(item.p95_ms);
       }
     });
@@ -199,17 +296,22 @@ export default function DashboardPage() {
     }));
   }, [filteredData]);
 
-  // Cost chart data
   const costChart = useMemo(() => {
-    return [...serviceStats]
-      .sort((a, b) => b.cost - a.cost)
-      .map((item) => ({
-        service: item.service,
-        cost: Number(item.cost.toFixed(2)),
-      }));
+    const grouped: Record<string, number> = {};
+
+    serviceStats.forEach((item) => {
+      grouped[item.service] =
+        (grouped[item.service] || 0) + item.cost;
+    });
+
+    return Object.entries(grouped)
+      .map(([service, cost]) => ({
+        service,
+        cost: Number(cost.toFixed(2)),
+      }))
+      .sort((a, b) => b.cost - a.cost);
   }, [serviceStats]);
 
-  // Identify services requiring attention
   const attentionCount = useMemo(() => {
     return serviceStats.filter(
       (item) =>
@@ -218,10 +320,17 @@ export default function DashboardPage() {
     ).length;
   }, [serviceStats]);
 
-  // Data quality checks
+  const serviceCount = useMemo(() => {
+    return new Set(
+      serviceStats.map((item) => item.service)
+    ).size;
+  }, [serviceStats]);
+
   const quality = useMemo(() => {
     const missingLatency = filteredData.filter(
-      (item) => item.p95_ms === null
+      (item) =>
+        item.p95_ms === null ||
+        item.p95_ms === undefined
     ).length;
 
     const negativeCosts = filteredData.filter(
@@ -249,19 +358,64 @@ export default function DashboardPage() {
     };
   }, [filteredData]);
 
-  // Reset all filters
   const resetFilters = () => {
-    setStartDate(MIN_DATE);
-    setEndDate(MAX_DATE);
+    setStartDate("");
+    setEndDate("");
     setService("all");
     setSearch("");
   };
 
   const hasFilters =
-    startDate !== MIN_DATE ||
-    endDate !== MAX_DATE ||
+    effectiveStartDate !== minDate ||
+    effectiveEndDate !== maxDate ||
     service !== "all" ||
-    search !== "";
+    search.trim() !== "";
+
+
+  if (loading) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-[#f8fafc]">
+        <div className="text-center">
+          <div className="mx-auto mb-4 h-9 w-9 animate-spin rounded-full border-4 border-emerald-500 border-t-transparent" />
+
+          <p className="text-sm font-semibold text-slate-700">
+            Loading service analytics...
+          </p>
+
+          <p className="mt-1 text-xs text-slate-400">
+            Fetching data from the API
+          </p>
+        </div>
+      </main>
+    );
+  }
+
+  if (error) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-[#f8fafc] px-5">
+        <div className="w-full max-w-md rounded-xl border border-rose-200 bg-white p-6 text-center shadow-sm">
+          <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-rose-50 text-rose-600">
+            <AlertTriangle size={22} />
+          </div>
+
+          <h2 className="text-lg font-bold text-slate-900">
+            Unable to load dashboard
+          </h2>
+
+          <p className="mt-2 text-sm text-slate-500">
+            {error}
+          </p>
+
+          <button
+            onClick={() => setRetryCount((prev) => prev + 1)}
+            className="mt-5 rounded-lg bg-slate-900 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-slate-700"
+          >
+            Retry
+          </button>
+        </div>
+      </main>
+    );
+  }
 
   return (
     <main className="min-h-screen bg-[#f8fafc] text-slate-900">
@@ -270,7 +424,8 @@ export default function DashboardPage() {
 
       <div className="mx-auto max-w-[1440px] space-y-6 px-5 py-8 lg:px-10">
 
-        {/* Page heading */}
+        {/* Page Heading */}
+
         <section className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
           <div>
             <p className="mb-2 text-xs font-semibold uppercase tracking-widest text-emerald-700">
@@ -287,30 +442,34 @@ export default function DashboardPage() {
           </div>
 
           <div className="text-xs text-slate-500">
-            October 2026 · {filteredData.length} records
+            {minDate && maxDate
+              ? `${minDate} to ${maxDate} · ${filteredData.length} records`
+              : "No dataset available"}
           </div>
         </section>
 
         {/* Filters */}
+
         <DashboardFilters
           search={search}
           setSearch={setSearch}
           service={service}
           setService={setService}
           services={services}
-          startDate={startDate}
+          startDate={effectiveStartDate}
           setStartDate={setStartDate}
-          endDate={endDate}
+          endDate={effectiveEndDate}
           setEndDate={setEndDate}
-          minDate={MIN_DATE}
-          maxDate={MAX_DATE}
+          minDate={minDate}
+          maxDate={maxDate}
           totalRecords={data.length}
           filteredRecords={filteredData.length}
           hasFilters={hasFilters}
           resetFilters={resetFilters}
         />
 
-        {/* KPI cards */}
+        {/* KPI Cards */}
+
         <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
 
           <MetricCard
@@ -347,13 +506,15 @@ export default function DashboardPage() {
 
         </section>
 
-        {/* Operational insights */}
+        {/* Operational Insights */}
+
         <OperationalInsight
           attentionCount={attentionCount}
-          serviceCount={serviceStats.length}
+          serviceCount={serviceCount}
         />
 
         {/* Charts */}
+
         <section className="grid grid-cols-1 gap-4 xl:grid-cols-2">
 
           <RequestTrendChart data={dailyTrend} />
@@ -362,18 +523,23 @@ export default function DashboardPage() {
 
         </section>
 
-        {/* Service table */}
+        {/* Service Performance Table */}
+
         <ServicePerformanceTable data={serviceStats} />
 
-        {/* Data quality */}
+        {/* Data Quality */}
+
         <DataQualityPanel quality={quality} />
 
         {/* Footer */}
+
         <footer className="flex flex-col justify-between gap-2 border-t border-slate-200 py-5 text-xs text-slate-400 sm:flex-row">
-          <p>OpsMonitor · Service Analytics Dashboard</p>
+          <p>
+            OpsMonitor · Service Analytics Dashboard
+          </p>
 
           <p>
-            Dataset: October 2026 · {data.length} records
+            {data.length} total records · {filteredData.length} displayed
           </p>
         </footer>
 
